@@ -66,18 +66,6 @@ def init_redis(api: FastAPI) -> None:
 
 def init_middlewares(api: FastAPI) -> None:
     @api.middleware("http")
-    async def add_db_to_request(request: Request, call_next):
-        request.state.db = request.app.state.db
-        response = await call_next(request)
-        return response
-
-    @api.middleware("http")
-    async def add_redis_to_request(request: Request, call_next):
-        request.state.redis = request.app.state.redis
-        response = await call_next(request)
-        return response
-
-    @api.middleware("http")
     async def add_process_time_header(request: Request, call_next):
         start_time = time.perf_counter_ns()
         response = await call_next(request)

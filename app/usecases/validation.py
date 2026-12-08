@@ -3,6 +3,10 @@ from __future__ import annotations
 import time
 
 
+def is_invalid_mode(mode: int) -> bool:
+    return mode not in range(8)
+
+
 def is_restricted(privileges: int) -> bool:
     return privileges & 1 == 0
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi import Depends
 
+from app.api.rest.context import get_context
 from app.api.rest.context import RequestContext
 from app.common import responses
 from app.common.errors import ServiceError
@@ -20,9 +21,11 @@ router = APIRouter()
 async def get_profile_rank_history(
     user_id: int,
     mode: int,
-    ctx: RequestContext = Depends(),
+    ctx: RequestContext = Depends(get_context),
 ):
-    data = await rank.fetch_many(ctx, user_id, mode)
+    if validation.is_invalid_mode(mode):
+        return responses.failure(ServiceError.MODE_INVALID, "Invalid mode.")
+
     user_data = await user.fetch_one(ctx, user_id)
 
     if isinstance(user_data, ServiceError):
@@ -45,6 +48,8 @@ async def get_profile_rank_history(
             "User is not active.",
             status_code=200,
         )
+
+    data = await rank.fetch_many(ctx, user_id, mode)
 
     # get current rank to create in real time rank history.
     current_rank_capture = await rank.fetch_current(
@@ -69,9 +74,8 @@ async def get_profile_rank_history(
 async def get_profile_peak_rank(
     user_id: int,
     mode: int,
-    ctx: RequestContext = Depends(),
+    ctx: RequestContext = Depends(get_context),
 ):
-    data = await rank.fetch_peak(ctx, user_id, mode)
     user_data = await user.fetch_one(ctx, user_id)
 
     if isinstance(user_data, ServiceError):
@@ -94,6 +98,8 @@ async def get_profile_peak_rank(
             "User is not active.",
             status_code=200,
         )
+
+    data = await rank.fetch_peak(ctx, user_id, mode)
 
     if isinstance(data, ServiceError):
         return responses.failure(

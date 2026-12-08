@@ -8,9 +8,12 @@ import datetime
 import time
 from timeit import default_timer as timer
 from typing import Any
+from typing import Iterator
 from typing import Mapping
 
 from shared_modules import logger
+from sqlalchemy import bindparam
+from sqlalchemy import text
 
 from app.common import settings
 from app.services import database
@@ -27,94 +30,69 @@ redis_map = {
     7: ("leaderboard_ap", "std"),
 }
 
-db_map = {
-    0: ("users_stats", "std"),
-    1: ("users_stats", "taiko"),
-    2: ("users_stats", "ctb"),
-    3: ("users_stats", "mania"),
-    4: ("rx_stats", "std"),
-    5: ("rx_stats", "taiko"),
-    6: ("rx_stats", "ctb"),
-    7: ("ap_stats", "std"),
-}
+BATCH_SIZE = 50
 
 
-async def fetch_rank(
-    user_id: int,
-    mode: int,
-) -> int:
-
-    (redis_key, mode_name) = redis_map[mode]
-    current_rank = await redis.zrevrank(f"ripple:{redis_key}:{mode_name}", user_id)
-
-    if current_rank is None:
-        current_rank = 0
-    else:
-        current_rank += 1
-
-    return current_rank
+def batches(items: list[Any]) -> Iterator[list[Any]]:
+    for start in range(0, len(items), BATCH_SIZE):
+        yield items[start : start + BATCH_SIZE]
 
 
-async def fetch_c_rank(
-    user_id: int,
-    mode: int,
-    country: str,
-) -> int:
-
-    (redis_key, mode_name) = redis_map[mode]
-    current_rank = await redis.zrevrank(
-        f"ripple:{redis_key}:{mode_name}:{country.lower()}",
-        user_id,
+def values_clause(rows: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+    clause = ", ".join(
+        "(" + ", ".join(f":{column}_{i}" for column in row) + ")"
+        for i, row in enumerate(rows)
     )
-
-    if current_rank is None:
-        current_rank = 0
-    else:
-        current_rank += 1
-
-    return current_rank
-
-
-async def fetch_pp(
-    user_id: int,
-    mode: int,
-) -> int:
-    (db_table, mode_name) = db_map[mode]
-
     params = {
-        "user_id": user_id,
+        f"{column}_{i}": value
+        for i, row in enumerate(rows)
+        for column, value in row.items()
     }
-    current_pp = await db.fetch_val(
-        f"SELECT pp_{mode_name} AS pp FROM {db_table} WHERE id = :user_id",
-        params,
-    )
-
-    if current_pp is None:
-        current_pp = 0
-
-    return current_pp
+    return clause, params
 
 
-async def record_peak(
-    user_id: int,
-    mode: int,
-    rank: int,
-    captured_at: datetime.datetime,
-) -> None:
-    await db.execute(
+async def fetch_ranks(users: list[Mapping[str, Any]]) -> Iterator[int]:
+    # Global then country rank for each mode of each user, 0 when unranked.
+    async with redis.pipeline(transaction=False) as pipe:
+        for user in users:
+            country = user["country"].lower()
+            for redis_key, mode_name in redis_map.values():
+                pipe.zrevrank(f"ripple:{redis_key}:{mode_name}", user["id"])
+                pipe.zrevrank(f"ripple:{redis_key}:{mode_name}:{country}", user["id"])
+        ranks = await pipe.execute()
+
+    return (0 if rank is None else rank + 1 for rank in ranks)
+
+
+async def fetch_pp(user_ids: list[int]) -> dict[int, Mapping[str, Any]]:
+    query = text(
         """\
+        SELECT `u`.`id`,
+               `v`.`pp_std` AS `pp_0`, `v`.`pp_taiko` AS `pp_1`, `v`.`pp_ctb` AS `pp_2`, `v`.`pp_mania` AS `pp_3`,
+               `r`.`pp_std` AS `pp_4`, `r`.`pp_taiko` AS `pp_5`, `r`.`pp_ctb` AS `pp_6`,
+               `a`.`pp_std` AS `pp_7`
+        FROM `users` `u`
+        LEFT JOIN `users_stats` `v` ON `v`.`id` = `u`.`id`
+        LEFT JOIN `rx_stats` `r` ON `r`.`id` = `u`.`id`
+        LEFT JOIN `ap_stats` `a` ON `a`.`id` = `u`.`id`
+        WHERE `u`.`id` IN :user_ids
+        """,
+    ).bindparams(bindparam("user_ids", user_ids, expanding=True))
+
+    return {row["id"]: row for row in await db.fetch_all(query)}
+
+
+async def record_peaks(rows: list[dict[str, Any]]) -> None:
+    clause, params = values_clause(rows)
+    await db.execute(
+        f"""\
         INSERT INTO `user_profile_peaks` (`user_id`, `mode`, `rank`, `achieved_at`)
-        VALUES (:user_id, :mode, :rank, :captured_at) AS new
+        VALUES {clause} AS new
         ON DUPLICATE KEY UPDATE
             `achieved_at` = IF(new.`rank` < `user_profile_peaks`.`rank`, new.`achieved_at`, `user_profile_peaks`.`achieved_at`),
             `rank` = LEAST(`user_profile_peaks`.`rank`, new.`rank`)
         """,
-        {
-            "user_id": user_id,
-            "mode": mode,
-            "rank": rank,
-            "captured_at": captured_at,
-        },
+        params,
     )
 
 
@@ -122,68 +100,94 @@ def is_inactive(user: Mapping[str, Any], now: int) -> bool:
     return (now - user["latest_activity"]) / 60 / 60 / 24 > 60
 
 
-async def gather_profile_history(user: Mapping[str, Any]) -> None:
-    user_id = user["id"]
-    privileges = user["privileges"]
+async def gather_profile_history(users: list[Mapping[str, Any]]) -> None:
+    pp = await fetch_pp([user["id"] for user in users])
+    ranks = await fetch_ranks(users)
+    captured_at = datetime.datetime.now()
 
-    # The profile endpoints refuse these users, so a copy of their last row is never read.
-    if is_inactive(user, int(time.time())) or not privileges & 1:
+    history = []
+    peaks = []
+    for user in users:
+        user_id = user["id"]
+        for mode in range(8):
+            user_rank = next(ranks)
+            country_rank = next(ranks)
+            pp_val = pp[user_id][f"pp_{mode}"] or 0
+
+            if not user_rank and not pp_val:
+                continue
+
+            history.append(
+                {
+                    "user_id": user_id,
+                    "mode": mode,
+                    "pp": pp_val,
+                    "rank": user_rank,
+                    "c_rank": country_rank,
+                    "captured_at": captured_at,
+                },
+            )
+            if user_rank:
+                peaks.append(
+                    {
+                        "user_id": user_id,
+                        "mode": mode,
+                        "rank": user_rank,
+                        "captured_at": captured_at,
+                    },
+                )
+
+    if not history:
         return
 
-    for mode in range(8):
-        user_rank = await fetch_rank(user_id, mode)
-        country_rank = await fetch_c_rank(user_id, mode, user["country"])
-
-        pp_val = await fetch_pp(user_id, mode)
-        captured_at = datetime.datetime.now()
-
-        if not user_rank and not pp_val:
-            continue
-
+    # One commit per batch, because each one waits on an fsync.
+    async with db.write_database.transaction():
         # A restart or deploy runs the crawler again; keep one point per day, the latest.
         await db.execute(
-            "DELETE FROM `user_profile_history` WHERE `user_id` = :user_id AND `mode` = :mode AND `captured_at` >= :day_start",
-            {
-                "user_id": user_id,
-                "mode": mode,
-                "day_start": captured_at.replace(hour=0, minute=0, second=0, microsecond=0),
-            },
+            text(
+                "DELETE FROM `user_profile_history` WHERE (`user_id`, `mode`) IN :keys AND `captured_at` >= :day_start",
+            ).bindparams(
+                bindparam(
+                    "keys",
+                    [(row["user_id"], row["mode"]) for row in history],
+                    expanding=True,
+                ),
+                bindparam(
+                    "day_start",
+                    captured_at.replace(hour=0, minute=0, second=0, microsecond=0),
+                ),
+            ),
         )
+        clause, params = values_clause(history)
         await db.execute(
-            "INSERT INTO `user_profile_history` (`user_id`, `mode`, `pp`, `rank`, `country_rank`, `captured_at`) VALUES (:user_id, :mode, :pp, :rank, :c_rank, :captured_at)",
-            {
-                "user_id": user_id,
-                "mode": mode,
-                "pp": pp_val,
-                "rank": user_rank,
-                "c_rank": country_rank,
-                "captured_at": captured_at,
-            },
+            f"INSERT INTO `user_profile_history` (`user_id`, `mode`, `pp`, `rank`, `country_rank`, `captured_at`) VALUES {clause}",
+            params,
         )
 
-        if user_rank:
-            await record_peak(user_id, mode, user_rank, captured_at)
+        if peaks:
+            await record_peaks(peaks)
 
 
-async def collapse_unchanged(user_id: int) -> None:
+async def collapse_unchanged(user_ids: list[int]) -> None:
     # An unchanged row adds nothing: the value on any date is the latest row at or before it.
     await db.execute(
-        """\
-        DELETE h FROM `user_profile_history` h
-        JOIN (
-            SELECT `mode`, `captured_at` FROM (
-                SELECT `mode`, `captured_at`, `rank`, `pp`, `country_rank`,
-                       LAG(`rank`) OVER w AS prev_rank,
-                       LAG(`pp`) OVER w AS prev_pp,
-                       LAG(`country_rank`) OVER w AS prev_country_rank
-                FROM `user_profile_history`
-                WHERE `user_id` = :user_id
-                WINDOW w AS (PARTITION BY `mode` ORDER BY `captured_at`)
-            ) t
-            WHERE `rank` <=> prev_rank AND `pp` <=> prev_pp AND `country_rank` <=> prev_country_rank
-        ) d ON h.`user_id` = :user_id AND h.`mode` = d.`mode` AND h.`captured_at` = d.`captured_at`
-        """,
-        {"user_id": user_id},
+        text(
+            """\
+            DELETE h FROM `user_profile_history` h
+            JOIN (
+                SELECT `user_id`, `mode`, `captured_at` FROM (
+                    SELECT `user_id`, `mode`, `captured_at`, `rank`, `pp`, `country_rank`,
+                           LAG(`rank`) OVER w AS prev_rank,
+                           LAG(`pp`) OVER w AS prev_pp,
+                           LAG(`country_rank`) OVER w AS prev_country_rank
+                    FROM `user_profile_history`
+                    WHERE `user_id` IN :user_ids
+                    WINDOW w AS (PARTITION BY `user_id`, `mode` ORDER BY `captured_at`)
+                ) t
+                WHERE `rank` <=> prev_rank AND `pp` <=> prev_pp AND `country_rank` <=> prev_country_rank
+            ) d ON h.`user_id` IN :user_ids AND h.`user_id` = d.`user_id` AND h.`mode` = d.`mode` AND h.`captured_at` = d.`captured_at`
+            """,
+        ).bindparams(bindparam("user_ids", user_ids, expanding=True)),
     )
 
 
@@ -196,15 +200,29 @@ async def prune_history(users: list[Mapping[str, Any]]) -> None:
     cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
     by_id = {user["id"]: user for user in users}
     rows = await db.fetch_all("SELECT DISTINCT `user_id` FROM `user_profile_history`")
+
+    inactive = []
+    active = []
     for row in rows:
         user_id = row["user_id"]
         user = by_id.get(user_id)
         if user is None or is_inactive(user, now):
-            await collapse_unchanged(user_id)
-        elif days > 0:
+            inactive.append(user_id)
+        else:
+            active.append(user_id)
+
+    for user_ids in batches(inactive):
+        await collapse_unchanged(user_ids)
+
+    if days > 0:
+        for user_ids in batches(active):
             await db.execute(
-                "DELETE FROM `user_profile_history` WHERE `user_id` = :user_id AND `captured_at` < :cutoff",
-                {"user_id": user_id, "cutoff": cutoff},
+                text(
+                    "DELETE FROM `user_profile_history` WHERE `user_id` IN :user_ids AND `captured_at` < :cutoff",
+                ).bindparams(
+                    bindparam("user_ids", user_ids, expanding=True),
+                    bindparam("cutoff", cutoff),
+                ),
             )
 
 
@@ -238,8 +256,13 @@ async def async_main() -> int:
     users = await db.fetch_all(
         "SELECT id, privileges, country, latest_activity FROM users",
     )
-    for user in users:
-        await gather_profile_history(user)
+    now = int(time.time())
+    # The profile endpoints refuse these users, so a copy of their last row is never read.
+    eligible = [
+        user for user in users if user["privileges"] & 1 and not is_inactive(user, now)
+    ]
+    for batch in batches(eligible):
+        await gather_profile_history(batch)
 
     await prune_history(users)
 

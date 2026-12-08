@@ -25,14 +25,9 @@ class TopScoreRepo:
     def __init__(self, ctx: Context) -> None:
         self.ctx = ctx
 
-    async def fetch_one(self, mode: int) -> dict[str, Any] | None:
+    async def fetch_all(self) -> list[dict[str, Any] | None]:
 
-        (c_mode_name, mode_name) = redis_map[mode]
-        key = self.REDIS_KEY.format(c_mode_name, mode_name)
+        keys = [self.REDIS_KEY.format(*names) for names in redis_map.values()]
+        raw_data = await self.ctx.redis.mget(keys)
 
-        raw_data = await self.ctx.redis.get(key)
-
-        if raw_data is None:
-            return None
-
-        return orjson.loads(raw_data)
+        return [None if raw is None else orjson.loads(raw) for raw in raw_data]

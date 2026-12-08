@@ -48,11 +48,10 @@ async def fetch_current(
 ) -> RankCapture | None:
 
     (redis_key, mode_name) = mode_map[mode]
-    current_rank = await ctx.redis.zrevrank(f"ripple:{redis_key}:{mode_name}", user_id)
-    current_c_rank = await ctx.redis.zrevrank(
-        f"ripple:{redis_key}:{mode_name}:{country.lower()}",
-        user_id,
-    )
+    async with ctx.redis.pipeline(transaction=False) as pipe:
+        pipe.zrevrank(f"ripple:{redis_key}:{mode_name}", user_id)
+        pipe.zrevrank(f"ripple:{redis_key}:{mode_name}:{country.lower()}", user_id)
+        current_rank, current_c_rank = await pipe.execute()
 
     if current_rank is None or current_c_rank is None:
         return None

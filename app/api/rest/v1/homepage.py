@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi import Depends
 
+from app.api.rest.context import get_context
 from app.api.rest.context import RequestContext
 from app.common import responses
 from app.common.errors import ServiceError
@@ -16,21 +17,16 @@ router = APIRouter()
 
 @router.get("/statistics/homepage", response_model=Success[HomepageStats])
 async def get_homepage_statistics(
-    ctx: RequestContext = Depends(),
+    ctx: RequestContext = Depends(get_context),
 ):
 
-    top_scores = []
-    for mode in range(8):
-        top_score_data = await score.fetch_one(ctx, mode)
-
-        if isinstance(top_score_data, ServiceError):
-            return responses.failure(
-                top_score_data,
-                "Failed to fetch top score.",
-                status_code=200,
-            )
-
-        top_scores.append(top_score_data)
+    top_scores = await score.fetch_all(ctx)
+    if isinstance(top_scores, ServiceError):
+        return responses.failure(
+            top_scores,
+            "Failed to fetch top score.",
+            status_code=200,
+        )
 
     online_history_data = await online.fetch_many(ctx)
     if isinstance(online_history_data, ServiceError):

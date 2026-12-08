@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi import Depends
 
+from app.api.rest.context import get_context
 from app.api.rest.context import RequestContext
 from app.common import responses
 from app.common.errors import ServiceError
@@ -19,9 +20,11 @@ router = APIRouter()
 async def get_profile_pp_history(
     user_id: int,
     mode: int,
-    ctx: RequestContext = Depends(),
+    ctx: RequestContext = Depends(get_context),
 ):
-    data = await pp.fetch_many(ctx, user_id, mode)
+    if validation.is_invalid_mode(mode):
+        return responses.failure(ServiceError.MODE_INVALID, "Invalid mode.")
+
     user_data = await user.fetch_one(ctx, user_id)
 
     if isinstance(user_data, ServiceError):
@@ -44,6 +47,8 @@ async def get_profile_pp_history(
             "User is not active.",
             status_code=200,
         )
+
+    data = await pp.fetch_many(ctx, user_id, mode)
 
     # get current pp to create in real time pp history.
     current_pp_capture = await pp.fetch_current(ctx, user_id, mode)
