@@ -16,6 +16,7 @@ from sqlalchemy import bindparam
 from sqlalchemy import text
 
 from app.common import settings
+from app.repositories.pp import STATS_MODES
 from app.services import database
 from app.services import redis as redis_service
 
@@ -64,22 +65,19 @@ async def fetch_ranks(users: list[Mapping[str, Any]]) -> Iterator[int]:
     return (0 if rank is None else rank + 1 for rank in ranks)
 
 
-async def fetch_pp(user_ids: list[int]) -> dict[int, Mapping[str, Any]]:
+async def fetch_pp(user_ids: list[int]) -> dict[tuple[int, int, int], int]:
     query = text(
         """\
-        SELECT `u`.`id`,
-               `v`.`pp_std` AS `pp_0`, `v`.`pp_taiko` AS `pp_1`, `v`.`pp_ctb` AS `pp_2`, `v`.`pp_mania` AS `pp_3`,
-               `r`.`pp_std` AS `pp_4`, `r`.`pp_taiko` AS `pp_5`, `r`.`pp_ctb` AS `pp_6`,
-               `a`.`pp_std` AS `pp_7`
-        FROM `users` `u`
-        LEFT JOIN `users_stats` `v` ON `v`.`id` = `u`.`id`
-        LEFT JOIN `rx_stats` `r` ON `r`.`id` = `u`.`id`
-        LEFT JOIN `ap_stats` `a` ON `a`.`id` = `u`.`id`
-        WHERE `u`.`id` IN :user_ids
+        SELECT `user_id`, `variant`, `mode`, `pp`
+        FROM `user_stats`
+        WHERE `user_id` IN :user_ids AND `client` = 0
         """,
     ).bindparams(bindparam("user_ids", user_ids, expanding=True))
 
-    return {row["id"]: row for row in await db.fetch_all(query)}
+    return {
+        (row["user_id"], row["variant"], row["mode"]): row["pp"]
+        for row in await db.fetch_all(query)
+    }
 
 
 async def record_peaks(rows: list[dict[str, Any]]) -> None:
@@ -109,10 +107,10 @@ async def gather_profile_history(users: list[Mapping[str, Any]]) -> None:
     peaks = []
     for user in users:
         user_id = user["id"]
-        for mode in range(8):
+        for mode, (variant, game_mode) in enumerate(STATS_MODES):
             user_rank = next(ranks)
             country_rank = next(ranks)
-            pp_val = pp[user_id][f"pp_{mode}"] or 0
+            pp_val = pp.get((user_id, variant, game_mode), 0)
 
             if not user_rank and not pp_val:
                 continue
